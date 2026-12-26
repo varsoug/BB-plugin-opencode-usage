@@ -8,16 +8,17 @@ type FetchCall = { url: string; init?: RequestInit };
 const MODELS_URL = "https://opencode.ai/inference/v1/models";
 const CHAT_URL = "https://opencode.ai/inference/openai/v1/chat/completions";
 const RESPONSES_URL = "https://opencode.ai/inference/openai/v1/responses";
-const SYSTEMONE_URL = "https://opencode.ai/inference/systemone/v1/systemone";
 
 function freeModel(
   id: string,
   name: string,
   api: "chat-completions" | "responses" | "systemone" = "chat-completions",
+  type = "chat",
 ): Record<string, unknown> {
   return {
     id,
     name,
+    type,
     recommended_api: api,
     api: { [api]: { base_url: "https://opencode.ai/inference/openai/v1" } },
     cost: { text: { input: { price: 0 }, output: { price: 0 } } },
@@ -28,6 +29,7 @@ function paidModel(): Record<string, unknown> {
   return {
     id: "claude-fable-5",
     name: "Claude Fable 5",
+    type: "chat",
     recommended_api: "messages",
     api: {
       messages: { base_url: "https://opencode.ai/inference/anthropic/v1" },
@@ -43,7 +45,7 @@ const catalog = {
     freeModel("mimo-v2.6-flash-free", "MiMo-V2.6-Flash Free"),
     freeModel("deepseek-v4.1-flash-free", "DeepSeek V4.1 Flash 1214 Free"),
     freeModel("iceman-free", "Iceman Free"),
-    freeModel("jev-1.13-free", "Jev 1.13 Free", "systemone"),
+    freeModel("jev-1.13-free", "Jev 1.13 Free", "systemone", "decision"),
     paidModel(),
   ],
 };
@@ -83,7 +85,7 @@ describe("zen", () => {
     mock.restoreAll();
   });
 
-  it("discovers only free models and records their probe API", async () => {
+  it("discovers only free chat models and excludes non-chat catalog entries", async () => {
     const { calls } = installFetch(({ url }) => {
       if (url === MODELS_URL) return jsonResponse(catalog);
       return jsonResponse({ choices: [] });
@@ -98,7 +100,6 @@ describe("zen", () => {
         "mimo-v2.6-flash-free",
         "deepseek-v4.1-flash-free",
         "iceman-free",
-        "jev-1.13-free",
       ],
     );
     assert.deepEqual(models[1], {
@@ -108,16 +109,13 @@ describe("zen", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].init?.redirect, "error");
 
-    const systemone = await probe("jev-1.13-free");
-    assert.equal(systemone.status, "available");
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].url, SYSTEMONE_URL);
-    assert.equal(calls[1].init?.method, "POST");
-    assert.deepEqual(JSON.parse(String(calls[1].init?.body)), {
-      model: "jev-1.13-free",
-      state: "OK",
-      questions: { ok: { type: "noul", instructions: "Is the state OK?" } },
+    // System One decision models succeed anonymously but are not exposed to
+    // OpenCode chat clients, so they must not appear as available models.
+    assert.deepEqual(await probe("jev-1.13-free"), {
+      status: "unknown",
+      detail: "model is not available for anonymous probing",
     });
+    assert.equal(calls.length, 1);
   });
 
   it("probes a discovered free model with the catalog's recommended API", async () => {

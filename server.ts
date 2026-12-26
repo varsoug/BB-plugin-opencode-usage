@@ -304,6 +304,11 @@ export default async function plugin(bb: BbPluginApi) {
     return { counts, requests, signals };
   };
 
+  const isFutureLimit = (m: ModelUsage, now: number): boolean =>
+    m.status === "limited" &&
+    (m.resetAt !== undefined || m.nextAt > now) &&
+    (m.resetAt ?? m.nextAt) > now;
+
   const applyLocal = (
     read: LocalRead | null,
     ids: string[],
@@ -328,6 +333,10 @@ export default async function plugin(bb: BbPluginApi) {
         if (!s || s.at <= current.checkedAt) continue;
         const f = found.get(id);
         if (!f) continue;
+        // A local success inside an active limited retry/reset window does not
+        // override a probe or local 429; wait for the window to pass or for a
+        // probe to confirm recovery.
+        if (s.status === "available" && isFutureLimit(current, s.at)) continue;
         models[models.indexOf(current)] = makeModel(
           f,
           s,
@@ -374,11 +383,6 @@ export default async function plugin(bb: BbPluginApi) {
       else models.push(next);
     }
   };
-
-  const isFutureLimit = (m: ModelUsage, now: number): boolean =>
-    m.status === "limited" &&
-    (m.resetAt !== undefined || m.nextAt > now) &&
-    (m.resetAt ?? m.nextAt) > now;
 
   const run = async (forceAll: boolean) => {
     if (busy || signal?.aborted) return;

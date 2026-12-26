@@ -42,6 +42,7 @@ function freeCatalog(models: ModelOptions[]): Record<string, unknown> {
       return {
         id: model.id,
         name: `Catalog ${model.id}`,
+        type: "chat",
         recommended_api: api,
         api: { [api]: { base_url: "https://opencode.ai/inference/openai/v1" } },
         cost: {

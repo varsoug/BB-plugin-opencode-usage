@@ -43,6 +43,7 @@ function catalog(): Response {
       {
         id: "big-pickle",
         name: "Big Pickle",
+        type: "chat",
         recommended_api: "chat-completions",
         api: { "chat-completions": {} },
         cost: { text: { input: { price: 0 }, output: { price: 0 } } },

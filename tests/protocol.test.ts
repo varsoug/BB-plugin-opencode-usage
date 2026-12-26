@@ -54,6 +54,7 @@ function modelEntry(
   return {
     id,
     name,
+    type: "chat",
     recommended_api: api,
     api: {
       [api]: {

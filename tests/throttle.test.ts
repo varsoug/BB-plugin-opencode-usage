@@ -28,6 +28,7 @@ async function stubModel(handler: () => Response): Promise<void> {
           {
             id: "m",
             name: "Model",
+            type: "chat",
             recommended_api: "responses",
             api: { responses: { url: "https://example.invalid/responses" } },
             cost: { text: { input: { price: 0 }, output: { price: 0 } } },

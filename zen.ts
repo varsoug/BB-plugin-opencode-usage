@@ -277,7 +277,10 @@ export async function discover(): Promise<ZenModel[]> {
     if (!isRecord(entry)) continue;
     const id = typeof entry.id === "string" ? entry.id.trim() : "";
     const name = typeof entry.name === "string" ? entry.name.trim() : "";
-    if (!id || !name || !isFree(entry)) continue;
+    // Only chat models are exposed to OpenCode clients; other free catalog
+    // entries (e.g. System One decision models) use non-chat APIs the client
+    // cannot run and can succeed anonymously, producing false "available" rows.
+    if (entry.type !== "chat" || !id || !name || !isFree(entry)) continue;
 
     const api = entry.recommended_api;
     if (!isApi(api)) continue;

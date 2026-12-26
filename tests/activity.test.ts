@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -26,6 +27,8 @@ type Harness = {
   stop(controller: AbortController): Promise<void>;
   rpc: Record<string, (input: unknown) => unknown>;
   fetchCalls: Array<{ url: string }>;
+  appendRows(rows: SeedRow[]): void;
+  setProbe(probe: () => Response): void;
 };
 
 const originalFetch = globalThis.fetch;
@@ -48,6 +51,7 @@ function catalog(): Response {
       {
         id: "big-pickle",
         name: "Big Pickle",
+        type: "chat",
         recommended_api: "chat-completions",
         api: { "chat-completions": {} },
         cost: { text: { input: { price: 0 }, output: { price: 0 } } },
@@ -60,7 +64,7 @@ function probeResponse(): Response {
   return json({ choices: [{ message: { content: "OK" } }] });
 }
 
-function fakeFetch(h: Harness): typeof globalThis.fetch {
+function fakeFetch(h: Harness, getProbe: () => () => Response): typeof globalThis.fetch {
   return async (input: string | URL | Request): Promise<Response> => {
     const url =
       typeof input === "string"
@@ -70,7 +74,7 @@ function fakeFetch(h: Harness): typeof globalThis.fetch {
           : input.url;
     h.fetchCalls.push({ url });
     if (url === MODELS_URL) return catalog();
-    if (url === CHAT_URL) return probeResponse();
+    if (url === CHAT_URL) return getProbe()();
     throw new Error(`unexpected fetch: ${url}`);
   };
 }
@@ -117,7 +121,7 @@ function seedDatabase(dbPath: string, rows: SeedRow[]): void {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(
-      "CREATE TABLE session_message(id TEXT PRIMARY KEY, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
+      "CREATE TABLE IF NOT EXISTS session_message(id TEXT PRIMARY KEY, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT)",
     );
     const insert = db.prepare(
       "INSERT INTO session_message(id, type, time_created, time_updated, data) VALUES(?, ?, ?, ?, ?)",
@@ -137,7 +141,7 @@ function seedDatabase(dbPath: string, rows: SeedRow[]): void {
 }
 
 async function makeHarness(
-  options: { rows?: SeedRow[] } = {},
+  options: { rows?: SeedRow[]; probe?: () => Response } = {},
 ): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "bb-opencode-activity-"));
   tempDirs.push(dir);
@@ -149,10 +153,17 @@ async function makeHarness(
   let stored: StoredState | undefined;
   let serviceStart: ((signal: AbortSignal) => unknown) | undefined;
   let dispose: () => void = noop;
+  let probe: () => Response = options.probe ?? probeResponse;
 
   const h: Harness = {
     rpc: {},
     fetchCalls: [],
+    appendRows(rows) {
+      seedDatabase(dbPath, rows);
+    },
+    setProbe(next) {
+      probe = next;
+    },
     start() {
       const controller = new AbortController();
       active.add(controller);
@@ -167,7 +178,7 @@ async function makeHarness(
     },
   };
 
-  globalThis.fetch = fakeFetch(h);
+  globalThis.fetch = fakeFetch(h, () => probe);
   await plugin({
     settings: {
       define: () => ({
@@ -377,5 +388,94 @@ test("activity: manual refresh respects a future local Retry-After", async () =>
   assert.equal(probeCalls(h), 1, "refresh probes once Retry-After elapsed");
   assert.equal(model(h).status, "available");
   assert.equal(model(h).source, "probe");
+  await h.stop(controller);
+});
+
+function limitedProbeResponse(retryAfterSeconds: number): Response {
+  return new Response(JSON.stringify({ error: { message: "slow down" } }), {
+    status: 429,
+    headers: {
+      "content-type": "application/json",
+      "retry-after": String(retryAfterSeconds),
+    },
+  });
+}
+
+test("activity: local successes do not override a fresh probe limit inside its retry window", async () => {
+  let now = NOW;
+  Date.now = () => now;
+  const retryAfterMs = 10 * MINUTE;
+  const h = await makeHarness({
+    probe: () => limitedProbeResponse(retryAfterMs / 1000),
+  });
+  const controller = h.start();
+  await settle();
+
+  const limited = model(h);
+  assert.equal(limited.status, "limited");
+  assert.equal(limited.source, "probe");
+  assert.equal(limited.resetAt, now + retryAfterMs);
+  assert.equal(probeCalls(h), 1);
+
+  h.appendRows([successRow(now + MINUTE, "local-after-probe")]);
+  now += 2 * MINUTE;
+  h.rpc.refresh(null);
+  await settle();
+
+  assert.equal(model(h).status, "limited", "local success stays inside retry window");
+  assert.equal(model(h).source, "probe");
+  assert.equal(model(h).checkedAt, limited.checkedAt);
+  assert.equal(model(h).resetAt, limited.resetAt);
+  assert.equal(model(h).local24h, 1, "activity counts still update");
+  assert.equal(probeCalls(h), 1, "refresh respects the future retry window");
+
+  h.appendRows([successRow(now, "local-after-refresh")]);
+  now += MINUTE;
+  h.rpc.refresh(null);
+  await settle();
+  assert.equal(model(h).status, "limited");
+  assert.equal(probeCalls(h), 1);
+  await h.stop(controller);
+});
+
+test("activity: local success waits for an active local limit window before recovering", async () => {
+  let now = NOW;
+  Date.now = () => now;
+  const retryAfterMs = 10 * MINUTE;
+  const h = await makeHarness({ rows: [errorRow(now, retryAfterMs)] });
+  const controller = h.start();
+  await settle();
+
+  const limited = model(h);
+  assert.equal(limited.status, "limited");
+  assert.equal(limited.source, "local");
+  assert.equal(limited.resetAt, now + retryAfterMs);
+
+  h.appendRows([successRow(now + MINUTE, "early-success")]);
+  now += 2 * MINUTE;
+  h.rpc.refresh(null);
+  await settle();
+  assert.equal(
+    model(h).status,
+    "limited",
+    "local success inside local retry window is deferred",
+  );
+  assert.equal(model(h).checkedAt, limited.checkedAt);
+  assert.equal(model(h).resetAt, limited.resetAt);
+  assert.equal(model(h).local24h, 1);
+
+  const recoveryAt = (limited.resetAt as number) + MINUTE;
+  now = recoveryAt;
+  h.appendRows([successRow(recoveryAt, "recovery")]);
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    if (model(h).status === "available") break;
+    await delay(50);
+  }
+
+  const recovered = model(h);
+  assert.equal(recovered.status, "available");
+  assert.equal(recovered.source, "local");
+  assert.equal(recovered.recoveredAt, recoveryAt);
+  assert.equal(probeCalls(h), 0, "local recovery skips an unnecessary probe");
   await h.stop(controller);
 });
